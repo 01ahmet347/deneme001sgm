@@ -64,4 +64,4 @@ Yeni sürüm ekranın altında `Sürüm 2026.10.13.1` yazar. `/api/version` canl
 `npm test`: eşzamanlı masa/kullanıcı/cihaz rezervasyonları, QR, admin ataması, tek seferlik ceza, silme koruması, eski cihazın kaydı yeniden yazmaması, oturum devamlılığı, sınırlı eşzamanlı işlemler, tüm 17 panel/görünümün sunucu render kontrolü ve service worker bildirimi testleri. Transaction testleri bellek içi eşzamanlı veritabanı ile yapılır; Firebase emulator veya üretim veritabanı testi değildir. Gerçek Rules, Vercel fonksiyonları ve telefon teslimatı ayrıca doğrulanmalıdır.
 #   k u t u p h a n e p r o g r a m - s a r - c a m g m _ 0 1 
  
- # deneme001sgm
+ 

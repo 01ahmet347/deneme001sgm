@@ -1,3 +1,6 @@
+import { ManualViolationForm, StudentViolationNotices, BackupReminder, AdminBackupPanel } from './src/admin-safety-ui.jsx';
+import { DEFAULT_ADMIN_PREFERENCES } from './src/admin-preferences.js';
+import { KrokiViewport } from './src/kroki-viewport.jsx';
 import { AdminLibraryContent, RegistrationGuide, RulesDocument, useLibraryContent } from './src/library-content-ui.jsx';
 import { createQrCameraQueue } from './src/qr-camera-session.js';
 import { MaintenancePanel, FrozenOverlay } from './src/maintenance-ui.jsx';
@@ -64,7 +67,7 @@ import { requestStudentDesk } from './src/desk-request.js';
 import { isIstanbulAfterClose, lastConfiguredClosingAt } from './src/closing-visibility.js';
 import { reservationSelection } from './src/reservation-clock.js';
 import { mergeAccountApproval } from './src/approval-merge.js';
-import { violationPolicyPatch, countRecentUnpardonedViolations, activeViolationExpiryDates } from './src/restriction-policy.js';
+import { violationPolicyPatch, countRecentUnpardonedViolations, activeViolationExpiryDates, reportDeskWaitMinutes, reportDeskWaitRemaining, reportDeskWaitPatch } from './src/restriction-policy.js';
 import { allowedBreakCount, allowedBreakDuration, isHourlyBreakAvailable, istanbulDayKey } from './src/break-policy.js';
 import { createCloudActions } from './src/cloud-transactions.js';
 import { APP_VERSION, APP_UPDATED_AT, BUILD_COMMIT } from './src/version.js';
@@ -275,6 +278,7 @@ const DEFAULT_SETTINGS = {
   shortBreakDuration: 15,
   breakCooldown: 30,
   reportWaitTime: 5,
+  reportDeskWaitMinutes: 20,
   strikeLimit: 2,
   reportsEnabled: true,
   useCustomLayout: true,
@@ -700,8 +704,7 @@ const DynamicKrokiMap = ({ desks, layoutElements, onDeskClick, myDeskId, isPubli
       .filter(isElementVisibleForArea);
 
   return (
-    <div className="relative w-full h-[600px] sm:h-[800px] bg-slate-50 overflow-auto border-2 border-slate-300 rounded-2xl custom-scrollbar shadow-inner">
-       <div className="relative w-[900px] h-[1000px] bg-white bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:20px_20px]">
+    <KrokiViewport elements={visibleLayoutElements}>
           {visibleLayoutElements.map(el => {
               if (el.type === 'desk') {
                   const desk = getDesk(el.deskId);
@@ -721,8 +724,10 @@ const DynamicKrokiMap = ({ desks, layoutElements, onDeskClick, myDeskId, isPubli
                   return (
                       <button
                         key={el.id}
-                        onClick={() => desk && onDeskClick && onDeskClick(desk)}
-                        disabled={isPublic || (desk && !isAdmin && desk.status === 'disabled')}
+                        type="button"
+                        onClick={() => !isPublic && desk && (isAdmin || desk.status !== 'disabled') && onDeskClick && onDeskClick(desk)}
+                        aria-disabled={isPublic || !desk || (!isAdmin && desk.status === 'disabled')}
+                        tabIndex={isPublic || !desk || (!isAdmin && desk.status === 'disabled') ? -1 : 0}
                         style={{ left: el.x, top: el.y, width: el.w, height: el.h }}
                         className={`absolute flex flex-col items-center justify-center font-bold border transition-all ${statusClasses} ${!isPublic && desk && 'cursor-pointer'} ${isPublic && 'cursor-default'}`}
                       >
@@ -743,9 +748,34 @@ const DynamicKrokiMap = ({ desks, layoutElements, onDeskClick, myDeskId, isPubli
                   );
               }
           })}
-       </div>
-    </div>
+    </KrokiViewport>
   );
+};
+
+// Leader sessions deliberately bypass the normal student/admin sync. Use a
+// read-only listener here, so their map never shows stale cached desk status.
+const LeaderLiveMap = ({db,appId,uid,at}) => {
+  const [live,setLive]=useState({settings:null,layout:null,desks:null});
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    if(!db||!appId||!uid)return;
+    let alive=true;
+    setLive({settings:null,layout:null,desks:null});setError('');
+    const opts={includeMetadataChanges:true};
+    const base=['artifacts',appId,'public','data'];
+    const fail=()=>{if(alive)setError('Canlı kroki sunucudan alınamadı.');};
+    const subs=[
+      onSnapshot(doc(db,...base,'sgmConfig','settings'),opts,snap=>{if(alive&&!snap.metadata.fromCache)setLive(prev=>({...prev,settings:snap.data()||{}}));},fail),
+      onSnapshot(doc(db,...base,'sgmConfig','layout'),opts,snap=>{if(alive&&!snap.metadata.fromCache)setLive(prev=>({...prev,layout:snap.data()?.elements||[]}));},fail),
+      onSnapshot(collection(db,...base,'sgmDesks'),opts,snap=>{if(alive&&!snap.metadata.fromCache)setLive(prev=>({...prev,desks:snap.docs.map(d=>({...d.data(),id:Number(d.id)}))}));},fail)
+    ];
+    return()=>{alive=false;subs.forEach(unsub=>unsub());};
+  },[db,appId,uid]);
+  if(error)return <p role="status" className="text-sm text-amber-800">{error}</p>;
+  if(!live.settings||!live.layout||!live.desks)return <p role="status" className="text-sm text-slate-600">Güncel kroki yükleniyor…</p>;
+  if(live.settings.showMainLibraryKroki===false)return <p className="text-sm text-slate-600">Kroki şu anda yayında değil.</p>;
+  const elements=live.settings.useCustomLayout!==false&&live.layout.length?live.layout:generateDefaultLayout();
+  return <DynamicKrokiMap desks={live.desks} layoutElements={elements} isPublic area="main" at={at}/>;
 };
 
 const LayoutEditor = ({ initialElements, onSave }) => {
@@ -907,6 +937,8 @@ function MainApp() {
   const [adminAuthorized, setAdminAuthorized] = useState(false);
   const verifiedAdminUidRef = useRef(null);
   const [studentMessages, setStudentMessages] = useState([]);
+  const [adminPreferences, setAdminPreferences] = useState(null);
+  const [adminPreferencesError, setAdminPreferencesError] = useState('');
   const [feedbackSending, setFeedbackSending] = useState(false);
   const feedbackInFlightRef = useRef(false);
 
@@ -2014,6 +2046,13 @@ function MainApp() {
     return payload.result;
   };
   useEffect(() => {
+    if (!adminAuthorized || !fbUser || view !== 'admin_dash') { setAdminPreferences(null); setAdminPreferencesError(''); return; }
+    let cancelled=false;
+    const load=()=>runAdminMaintenance('admin_preferences_get').then(result=>{if(!cancelled){setAdminPreferences(result);setAdminPreferencesError('');}}).catch(()=>{if(!cancelled)setAdminPreferencesError('YP tercihleri getirilemedi. Yeni sürümün sunucu dosyalarını kontrol edin.');});
+    load();
+    return()=>{cancelled=true;};
+  },[adminAuthorized,fbUser?.uid,view]);
+  useEffect(() => {
     if (adminTab !== 'settings' || !adminAuthorized || !fbUser) return;
     let cancelled = false;
     setClosureHistoryStatus('Yükleniyor...');
@@ -2479,6 +2518,7 @@ function MainApp() {
         ? (await runAdminMaintenance('update_user', {
             userId: original.id,
             patch,
+            expectedStrikes: Number(original.strikes||0),
             expectedPermission: Object.fromEntries(
               ['blocked', 'pendingApproval', 'restrictedUntil', 'restrictionReason',
                'canReport', 'reportPermissionPolicyVersion', 'reportPermissionRestrictionUntil']
@@ -4042,7 +4082,8 @@ function MainApp() {
         addLog('IHLAL', `Masa ${deskId} ${result.mode === 'break_timeout' ? 'mola süresi aşıldığı' : 'ihbar QR ile doğrulanmadığı'} için boşaltıldı. Toplam ihlal: ${result.user?.strikes || 0}`, deskId, userId, false, null, { eventId: result.eventId });
         if (currentUser?.id === userId) {
           sendNotification('İhlal: Masanız Boşaltıldı', `Masa ${deskId} otomatik boşaltıldı.`);
-          showMessage('Masanız Otomatik Boşaltıldı', 'İhlal nedeniyle masanız boşaltıldı. Bu masayı bugün tekrar alamazsınız. Son 7 günde ikinci ihlalde 7 günlük kısıtlama uygulanır.', 'danger');
+          const remaining = reportDeskWaitRemaining(result.user, Date.now() + serverTimeOffsetMs);
+          showMessage('Masanız Otomatik Boşaltıldı', `İhlal nedeniyle masanız boşaltıldı. Bu masayı bugün tekrar alamazsınız.${remaining > 0 ? ` Ayrıca ${formatTime(remaining)} boyunca hiçbir masayı alamazsınız.` : ''} Son 7 günde ikinci ihlalde 7 günlük kısıtlama uygulanır.`, 'danger');
         }
       }
     } catch (error) { handleFirestoreQuotaError(error); }
@@ -4462,6 +4503,7 @@ function MainApp() {
                        activeDeskRole: updateInfo.shouldReleaseDesk ? null : u.activeDeskRole,
                        strikes: newStrikes,
                        ...applyViolationPolicy(u, updateInfo.deskId, currentTime),
+                       ...(['report_timeout', 'guest_report_timeout'].includes(updateInfo.type) ? reportDeskWaitPatch(u, currentTime, settingsRef.current) : {}),
                        // Mola süresi aşılmış olsa bile masa korunuyorsa yeni mola için 30 dk çalışma yeniden başlar.
                        lastActiveTime: (!updateInfo.shouldReleaseDesk && (updateInfo.type === 'break_timeout' || updateInfo.type === 'guest_break_timeout'))
                          ? currentTime
@@ -4540,6 +4582,12 @@ function MainApp() {
       setScannerConfig({ isOpen: false, mode: null, title: '' });
       addLog('KISITLI_ISLEM_ENGELLENDI', `${action} işlemi hesap kısıtı nedeniyle engellendi.`, null, user?.id || currentUser?.id || null);
       showMessage('Hesabınız Kısıtlı', 'Kısıtlı hesaplar masa seçemez, boş masa ihbarı ve dilek / şikayet gönderemez. Gerekli kontroller için kütüphane sorumlusu ile iletişime geçin.', 'warning');
+      return null;
+    }
+    const reportWait = reportDeskWaitRemaining(user, Date.now() + serverTimeOffsetMs);
+    if (deskClaim && reportWait > 0) {
+      setScannerConfig({ isOpen: false, mode: null, title: '' });
+      showMessage('İhbar Sonrası Masa Bekleme Süresi', `İhbar nedeniyle hiçbir masayı alamazsınız. Kalan süre: ${formatTime(reportWait)}. Süre bitince diğer uygun masaları seçebilirsiniz.`, 'warning');
       return null;
     }
     if (deskClaim && Number(user.deskReclaimDeskId || 0) === Number(deskId) && deskWaitRemaining(user) > 0) {
@@ -6612,6 +6660,8 @@ function MainApp() {
             (u.activeDeskId || Number(u.pendingDeskDeadline || 0) > nowTime))) {
           return showMessage('Atama Engellendi', 'Kullanıcının veya cihazının başka bir aktif masası / rezervasyonu bulunuyor.', 'warning');
         }
+        const reportWait = reportDeskWaitRemaining(target, nowTime + serverTimeOffsetMs);
+        if (reportWait > 0) return showMessage('Atama Engellendi', `İhbar sonrası tüm masalar için bekleme devam ediyor: ${formatTime(reportWait)}.`, 'warning');
         const waited = deskWaitRemaining(target, nowTime);
         if (db) {
           try {
@@ -6674,6 +6724,20 @@ function MainApp() {
     });
   };
 
+  const openManualViolation = user => {
+    if(!db || !adminAuthorized) return showMessage('Yönetici Bağlantısı Gerekli','İhlal ve mesajın birlikte sunucuya kaydedilebilmesi için canlı bağlantı gerekli.','warning');
+    setLiveDeskId(null);setAdminUserEditId(null);
+    showMessage('Gerekçeli İhlal Ver',
+      <ManualViolationForm key={user.id} user={user} initialReason={(adminPreferences||DEFAULT_ADMIN_PREFERENCES).defaultViolationReason}
+        onIssue={async input=>{
+          const result=await runAdminMaintenance('admin_issue_violation',input);
+          if(!result?.id)throw new Error('Sunucu ihlal işlemini doğrulamadı.');
+          // Persisted private notice is authoritative. FCM is optional.
+          void sendServerPush({userId:user.id,type:'IHLAL_ADMIN',logId:result.id}).catch(()=>{});
+        }}
+        onBack={()=>openAdminUserEditor(user.id)}/>, 'warning');
+  };
+
   const renderAdminUserEditorContent = (userId) => {
     const safeUsers = Array.isArray(users) ? users : [];
     const user = safeUsers.find(u => u.id === userId);
@@ -6705,6 +6769,7 @@ function MainApp() {
           </div>
         </div>
 
+        <button type="button" onClick={()=>openManualViolation(user)} className="w-full py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold">İhlal Ver ve Gerekçe Bildir</button>
         <p className="text-xs font-semibold text-slate-600">Son 7 gündeki ihlal: {countRecentUnpardonedViolations(user)}</p>
         {adminAuthorized&&<section className="border rounded-xl p-3 space-y-2"><b>Haftalık ihlal sıfırlanma tarihleri</b>{activeViolationExpiryDates(user,now).length===0?<p>Aktif haftalık ihlal yok.</p>:activeViolationExpiryDates(user,now).map((v,i)=><div key={`${v.at}-${i}`} className="text-sm"><p>İhlal: {new Date(v.at).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'})}</p><p>Sıfırlanma: {new Date(v.expiresAt).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'})}</p></div>)}{Number(user.restrictedUntil)>now&&<p className="text-sm">Kısıtlama bitişi: {new Date(Number(user.restrictedUntil)).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'})}</p>}</section>}
         <form
@@ -6716,8 +6781,11 @@ function MainApp() {
             const newName = String(formData.get('editName') || '').trim();
             const newPhone = cleanIdentityFormat(formData.get('editSpecialCode'));
             const newPin = cleanPinFormat(formData.get('editPin'));
+            const strikeField=e.currentTarget.elements.namedItem('editStrikes');
+            const strikeBase=strikeField?.dataset.strikeBase;
+            if(strikeBase!=null&&Number(strikeBase)!==currentStrikeCount)return showMessage('İhlal Sayısı Değişti','Bu hesabın ihlal sayısı başka bir işlemle değişti. Bilgileri yeniden açıp güncel değeri kontrol edin.','warning');
             const parsedStrikes = parseInt(formData.get('editStrikes'), 10);
-            const newStrikes = Number.isFinite(parsedStrikes) ? Math.max(0, parsedStrikes) : 0;
+            const newStrikes = strikeBase==null?currentStrikeCount:Number.isFinite(parsedStrikes) ? Math.max(0, parsedStrikes) : currentStrikeCount;
             const restrictionDays = Math.max(0, Number(formData.get('restrictionDays') || 0));
             const restrictionText = String(formData.get('restrictionReason') || '').trim().slice(0, 300);
             const newBlocked = false;
@@ -6797,12 +6865,12 @@ function MainApp() {
             <div className="flex items-center justify-between gap-3">
               <div>
                 <label className="block text-sm font-black text-red-800">Günlük İhlal Cezası</label>
-                <p className="text-[11px] text-red-600 mt-0.5">Mevcut ihlal sayısını değiştirebilir veya hızlı işlemleri kullanabilirsiniz.</p>
+                <p className="text-[11px] text-red-600 mt-0.5">Mevcut günlük sayacı düzeltmek için bu alanı kullanın. Yeni ihlal vermek için yukarıdaki gerekçeli ihlal butonunu kullanın.</p>
               </div>
               <span className="px-3 py-1 bg-white border border-red-200 rounded-lg text-red-700 font-black">{currentStrikeCount}</span>
             </div>
 
-            <input type="number" min="0" step="1" name="editStrikes" defaultValue={currentStrikeCount} className="w-full p-3 border border-red-300 rounded-xl bg-white font-bold text-red-700 focus:outline-none focus:ring-2 focus:ring-red-500" />
+            <input type="number" min="0" step="1" name="editStrikes" defaultValue={currentStrikeCount} onChange={e=>{if(e.currentTarget.dataset.strikeBase==null)e.currentTarget.dataset.strikeBase=String(currentStrikeCount);}} className="w-full p-3 border border-red-300 rounded-xl bg-white font-bold text-red-700 focus:outline-none focus:ring-2 focus:ring-red-500" />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
@@ -7040,6 +7108,7 @@ function MainApp() {
     !(myUserObj.activeDeskId && Number(myUserObj.adminDeskOverrideDeskId) === Number(myUserObj.activeDeskId) &&
       Number(myDesk?.sessionStartTime) === Number(myUserObj.adminDeskOverrideSessionStart))); 
   const studentDeskWait = deskWaitRemaining(myUserObj, now);
+  const studentReportDeskWait = reportDeskWaitRemaining(myUserObj, now + serverTimeOffsetMs);
   const filteredUsers = safeUsersList.filter(u => !userSearch.trim() || [u.name, u.specialCode, u.pin].some(value => String(value || '').toLocaleLowerCase('tr-TR').includes(userSearch.trim().toLocaleLowerCase('tr-TR'))));
   const linkedDeskIsReal = u => !u.activeDeskId || (Array.isArray(desks) && desks.some(d =>
     Number(d.id) === Number(u.activeDeskId) && (String(d.occupant || '') === String(u.id) || String(d.guestOccupant || '') === String(u.id))));
@@ -8383,8 +8452,10 @@ function MainApp() {
                 </div>
               )}
               {studentRestricted && <div className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl"><b>Hesabınız kısıtlı.</b> Masa seçimi, boş masa ihbarı ve dilek / şikayet kapalıdır. {myUserObj?.formInfoRestrictionReason || myUserObj?.restrictionReason} Kütüphane sorumlusu gerekli kontrollerden sonra kısıtı kaldırabilir.<button onClick={refreshStudentProfile} className="block mt-2 px-3 py-2 bg-white border border-amber-300 rounded-lg font-bold">Hesap Durumunu Yenile</button></div>}
-              {!studentRestricted && studentDeskWait > 0 && <div className="p-4 bg-blue-50 border border-blue-200 text-blue-900 rounded-2xl"><b>Yalnızca Masa {myUserObj?.deskReclaimDeskId} için kalan bekleme: {formatTime(studentDeskWait)}</b><p>Diğer uygun masaları hemen seçebilirsiniz. Yönetici istisna uygulayabilir.</p></div>}
+              {!studentRestricted && studentReportDeskWait > 0 && <div role="status" className="p-4 bg-orange-50 border border-orange-300 text-orange-900 rounded-2xl"><div className="flex items-center gap-2 font-bold"><Clock className="w-5 h-5"/> İhbar Sonrası Masa Alma Bekleme Süresi</div><div className="font-mono text-3xl font-black mt-2">{formatTime(studentReportDeskWait)}</div><p className="text-sm mt-1">Bu süre boyunca hiçbir masayı alamazsınız. Süre sona erdiğinde diğer uygun masaları seçebilirsiniz; ihlal nedeniyle kaybettiğiniz masaya ilişkin mevcut kural devam eder.</p></div>}
+              {!studentRestricted && studentReportDeskWait === 0 && studentDeskWait > 0 && <div className="p-4 bg-blue-50 border border-blue-200 text-blue-900 rounded-2xl"><b>Yalnızca Masa {myUserObj?.deskReclaimDeskId} için kalan bekleme: {formatTime(studentDeskWait)}</b><p>Diğer uygun masaları hemen seçebilirsiniz. Yönetici istisna uygulayabilir.</p></div>}
               {registrationResult && myUserObj?.pendingApproval && <div className="p-4 bg-white border rounded-2xl space-y-2"><p><b>GM özel kodunu yazmayı unutmayın:</b> {myUserObj.specialCode}</p><button disabled={registrationRedirectBusy} onClick={openRegistrationGoogleForm} className="p-3 bg-green-600 text-white rounded-xl">Kayıt formunu aç</button></div>}
+              {myUserObj?.id && <StudentViolationNotices key={myUserObj.id} db={db} appId={appId} userId={myUserObj.id} authUid={fbUser?.uid}/>}
               <StudentActivityWidget key={`activity-${myUserObj?.id||'none'}`} auth={auth} user={myUserObj} desk={myDesk} now={now+serverTimeOffsetMs}/>
               <FeedbackHistory key={`feedback-${myUserObj?.id||'none'}`} auth={auth} userId={myUserObj?.id}/>
               <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden relative">
@@ -8403,7 +8474,7 @@ function MainApp() {
                             <label className="block text-sm font-bold text-slate-700 mb-2">Masanızı Seçin</label>
                             <select
                               id="student_desk_select"
-                              disabled={studentRestricted}
+                              disabled={studentRestricted || studentReportDeskWait > 0}
                               defaultValue=""
                               onChange={(e) => {
                                 if (!e.target.value) return;
@@ -8442,7 +8513,7 @@ function MainApp() {
                           </div>
                           <p className="text-sm text-slate-600 text-left">Yalnızca <b>Masa {selectedDeskId}</b> üzerindeki QR kod kabul edilir. Farklı masa QR kodu okutulursa işlem yapılmaz.</p>
                           <div className="flex flex-col sm:flex-row gap-3">
-                            <button disabled={studentRestricted || (studentDeskWait > 0 && Number(selectedDeskId) === Number(myUserObj?.deskReclaimDeskId))} onClick={() => setScannerConfig({ isOpen: true, mode: 'claim', title: `Masa ${selectedDeskId} QR Doğrulaması` })} className="flex-1 bg-blue-600 text-white px-5 py-4 rounded-xl hover:bg-blue-700 shadow-md flex items-center justify-center gap-2 font-bold">
+                            <button disabled={studentRestricted || studentReportDeskWait > 0 || (studentDeskWait > 0 && Number(selectedDeskId) === Number(myUserObj?.deskReclaimDeskId))} onClick={() => setScannerConfig({ isOpen: true, mode: 'claim', title: `Masa ${selectedDeskId} QR Doğrulaması` })} className="flex-1 bg-blue-600 text-white px-5 py-4 rounded-xl hover:bg-blue-700 shadow-md flex items-center justify-center gap-2 font-bold">
                               <QrCode className="w-5 h-5"/> Seçilen Masanın QR'ını Okut
                             </button>
                             <button type="button" disabled={deskCancellationBusy} onClick={() => cancelDeskSelection()} className="px-5 py-4 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded-xl font-bold">{deskCancellationBusy ? 'İptal Ediliyor…' : 'Seçimi İptal Et'}</button>
@@ -8668,7 +8739,7 @@ function MainApp() {
             setFbUser(credential.user);setLeaderProfile(payload.leader);setView('leader_dash');
           }}/>
       case 'leader_dash':
-        return <LeaderDashboard auth={auth} leader={leaderProfile} onEnablePush={async()=>{
+        return <LeaderDashboard auth={auth} leader={leaderProfile} liveMap={<LeaderLiveMap db={db} appId={appId} uid={fbUser?.uid} at={now+serverTimeOffsetMs}/>} onEnablePush={async()=>{
           if(!('Notification' in window)||!navigator.serviceWorker||!await isMessagingSupported())throw new Error('Bu cihaz push bildirimini desteklemiyor.');
           if(await Notification.requestPermission()!=='granted')throw new Error('Bildirim izni verilmedi.');
           const vapidKey=resolveFirebaseVapidKey();if(!isValidFirebaseVapidKey(vapidKey))throw new Error('YP Web Push anahtarını kontrol edin.');
@@ -8767,6 +8838,7 @@ function MainApp() {
                       { id: 'violations', icon: <ShieldAlert className="w-5 h-5"/>, label: 'İhlal Kayıtları' },
                       { id: 'feedback', icon: <FileText className="w-5 h-5"/>, label: 'Dilek / Şikayet' },
                       { id: 'qr_print', icon: <QrCode className="w-5 h-5"/>, label: 'Toplu QR' },
+                      { id: 'weekly_backup', icon: <Save className="w-5 h-5"/>, label: 'Haftalık Yedek / Tercihler' },
                       { id: 'qr_backup', icon: <Save className="w-5 h-5"/>, label: 'QR Yedekleri' },
                       { id: 'push_status', icon: <Smartphone className="w-5 h-5"/>, label: 'Push Durumu' },
                     ].map(tab => (
@@ -8819,6 +8891,12 @@ function MainApp() {
                 </button>
               </div>
               
+              <BackupReminder preferences={adminPreferences} now={now+serverTimeOffsetMs} onOpen={()=>setAdminTab('weekly_backup')}/>
+              {adminPreferencesError && <p role="status" className="text-xs text-amber-800 mb-2">{adminPreferencesError}</p>}
+              {adminTab === 'weekly_backup' && <AdminBackupPanel preferences={adminPreferences} db={db} appId={appId}
+                authorize={requireAdminForUserWrite} currentUid={()=>auth?.currentUser?.uid} onTab={setAdminTab}
+                onSave={async draft=>setAdminPreferences(await runAdminMaintenance('admin_preferences_save',draft))}
+                confirmBackup={async()=>setAdminPreferences(await runAdminMaintenance('admin_preferences_confirm_backup'))}/>}
               {adminTab === 'desks' && (
                 <div className="bg-white p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200">
                   {(!app && !db) && (
@@ -9028,7 +9106,7 @@ function MainApp() {
                     <div className="mb-4 space-y-2"><label htmlFor="user-search" className="block font-bold text-slate-700">Kullanıcı Ara</label><input id="user-search" type="search" value={userSearch} onChange={e => setUserSearch(e.target.value)} placeholder="GM Özel Kod, şifre veya ad soyad yazın" className="w-full p-3 border rounded-xl"/><p className="text-xs text-slate-500">Bulunan: {filteredUsers.length} {userSearch && <button onClick={() => setUserSearch('')} className="ml-3 text-blue-700 font-bold">Aramayı temizle</button>}</p></div>
                     <table className="w-full text-left border-collapse text-sm min-w-[1100px]">
                       <thead><tr className="bg-slate-50 text-slate-500 border-b"><th className="p-3"><input type="checkbox" checked={filteredUsers.length > 0 && filteredUsers.every(u => selectedUserIds.includes(u.id))} onChange={e=>setSelectedUserIds(prev=>e.target.checked ? [...new Set([...prev, ...filteredUsers.map(u=>u.id)])] : prev.filter(id=>!filteredUsers.some(u=>u.id===id)))}/></th><th className="p-3">8 Haneli Şifre</th><th className="p-3">GM Özel Kod</th><th className="p-3">Hesap Durumu</th><th className="p-3">Aktif Masa</th><th className="p-3 text-center">İhlal</th><th className="p-3 text-center">İşlemler</th></tr></thead>
-                      <tbody>{filteredUsers.map(u=><tr key={u.id} className="border-b border-slate-100 hover:bg-slate-50"><td className="p-3"><input type="checkbox" checked={selectedUserIds.includes(u.id)} onChange={e=>setSelectedUserIds(prev=>e.target.checked?[...new Set([...prev,u.id])]:prev.filter(id=>id!==u.id))}/></td><td className="p-3 font-mono font-bold tracking-widest">{u.pin}</td><td className="p-3 font-mono font-black text-indigo-700 tracking-widest"><button onClick={() => openAdminUserEditor(u.id)} className="hover:underline">{u.specialCode || '-'}</button></td><td className="p-3">{u.blocked ? "Kısıtlı (Engelli)" : u.pendingApproval ? "Onay Bekliyor" : isRestricted(u, now) ? "Kısıtlı" : "Aktif"}<div className="text-xs text-slate-500 mt-1">İhbar: {isRestricted(u, now) ? "Hesap kısıtlı" : settings.reportsEnabled === false ? "Sistem genelinde kapalı" : u.canReport === false ? "Yetki kapalı" : "Açık"}</div></td><td className="p-3">{u.activeDeskId ? <>{`Masa ${u.activeDeskId}`}{!linkedDeskIsReal(u) && <span className="ml-2 text-xs font-semibold text-amber-700">(Kayıt uyuşmuyor)</span>}</> : 'Yok'}</td><td className="p-3 text-center text-red-600 font-bold">{u.strikes}</td><td className="p-3 text-center"><div className="flex flex-wrap justify-center gap-2"><button onClick={()=>openAdminUserEditor(u.id)} className="px-3 py-1 bg-blue-50 text-blue-700 rounded font-bold">Düzenle</button>{u.formGateEnabled===true && u.registrationFormStatus!=='verified' && u.pendingApproval===true && !u.blocked && !u.formInfoRestricted && !(Number(u.restrictedUntil||0)>Date.now()) && <button className="px-3 py-1 bg-green-100 text-green-800 rounded font-bold" onClick={async()=>{if(!window.confirm('Bu hesabı Form doğrulaması olmadan etkinleştirmek istiyor musunuz?'))return;try{await runAdminMaintenance('admin_form_activate',{userId:u.id});showMessage('Hesap Etkinleştirildi','Öğrenci giriş yapabilir.','success');}catch(e){showMessage('İşlem Başarısız',e.message,'warning');}}}>Form Olmadan Etkinleştir</button>}{isRestricted(u, now) && <button disabled={adminUserSavingId !== null} onClick={()=>handleAdminAction('approve_account',null,u.id)} className="px-3 py-1 bg-green-50 text-green-700 rounded font-bold disabled:opacity-50">Hesabı Onayla / Kısıtı Kaldır</button>}<button onClick={()=>handleAdminAction('toggle_block',null,u.id)} className="px-3 py-1 bg-slate-100 rounded font-bold">{isRestricted(u)?'Kısıtlı':'Kısıt Ver'}</button><button onClick={()=>handleAdminAction('delete_user',null,u.id)} className="px-3 py-1 bg-red-50 text-red-600 rounded font-bold">Sil</button></div></td></tr>)}</tbody>
+                      <tbody>{filteredUsers.map(u=><tr key={u.id} className="border-b border-slate-100 hover:bg-slate-50"><td className="p-3"><input type="checkbox" checked={selectedUserIds.includes(u.id)} onChange={e=>setSelectedUserIds(prev=>e.target.checked?[...new Set([...prev,u.id])]:prev.filter(id=>id!==u.id))}/></td><td className="p-3 font-mono font-bold tracking-widest">{u.pin}</td><td className="p-3 font-mono font-black text-indigo-700 tracking-widest"><button onClick={() => openAdminUserEditor(u.id)} className="hover:underline">{u.specialCode || '-'}</button></td><td className="p-3">{u.blocked ? "Kısıtlı (Engelli)" : u.pendingApproval ? "Onay Bekliyor" : isRestricted(u, now) ? "Kısıtlı" : "Aktif"}<div className="text-xs text-slate-500 mt-1">İhbar: {isRestricted(u, now) ? "Hesap kısıtlı" : settings.reportsEnabled === false ? "Sistem genelinde kapalı" : u.canReport === false ? "Yetki kapalı" : "Açık"}</div></td><td className="p-3">{u.activeDeskId ? <>{`Masa ${u.activeDeskId}`}{!linkedDeskIsReal(u) && <span className="ml-2 text-xs font-semibold text-amber-700">(Kayıt uyuşmuyor)</span>}</> : 'Yok'}</td><td className="p-3 text-center text-red-600 font-bold">{u.strikes}</td><td className="p-3 text-center"><div className="flex flex-wrap justify-center gap-2"><button onClick={()=>openAdminUserEditor(u.id)} className="px-3 py-1 bg-blue-50 text-blue-700 rounded font-bold">Düzenle</button><button type="button" onClick={()=>openManualViolation(u)} className="px-3 py-1 bg-red-100 text-red-800 rounded font-bold">İhlal Ver</button>{u.formGateEnabled===true && u.registrationFormStatus!=='verified' && u.pendingApproval===true && !u.blocked && !u.formInfoRestricted && !(Number(u.restrictedUntil||0)>Date.now()) && <button className="px-3 py-1 bg-green-100 text-green-800 rounded font-bold" onClick={async()=>{if(!window.confirm('Bu hesabı Form doğrulaması olmadan etkinleştirmek istiyor musunuz?'))return;try{await runAdminMaintenance('admin_form_activate',{userId:u.id});showMessage('Hesap Etkinleştirildi','Öğrenci giriş yapabilir.','success');}catch(e){showMessage('İşlem Başarısız',e.message,'warning');}}}>Form Olmadan Etkinleştir</button>}{isRestricted(u, now) && <button disabled={adminUserSavingId !== null} onClick={()=>handleAdminAction('approve_account',null,u.id)} className="px-3 py-1 bg-green-50 text-green-700 rounded font-bold disabled:opacity-50">Hesabı Onayla / Kısıtı Kaldır</button>}<button onClick={()=>handleAdminAction('toggle_block',null,u.id)} className="px-3 py-1 bg-slate-100 rounded font-bold">{isRestricted(u)?'Kısıtlı':'Kısıt Ver'}</button><button onClick={()=>handleAdminAction('delete_user',null,u.id)} className="px-3 py-1 bg-red-50 text-red-600 rounded font-bold">Sil</button></div></td></tr>)}</tbody>
                     </table>
                   </div>
                 </div>
@@ -9094,6 +9172,7 @@ function MainApp() {
                         hourlyBreakDuration: Number(formData.get('hourlyBreakDuration')),
                         breakCooldown: Math.max(30, Number.isFinite(parseInt(formData.get('breakCooldown'))) ? parseInt(formData.get('breakCooldown')) : 30),
                         reportWaitTime: Number.isFinite(parseInt(formData.get('reportWaitTime'))) && parseInt(formData.get('reportWaitTime')) > 0 ? parseInt(formData.get('reportWaitTime')) : 5,
+                        reportDeskWaitMinutes: Number(formData.get('reportDeskWaitMinutes')),
                         strikeLimit: Number.isFinite(parseInt(formData.get('strikeLimit'))) && parseInt(formData.get('strikeLimit')) > 0 ? parseInt(formData.get('strikeLimit')) : DEFAULT_SETTINGS.strikeLimit,
                         reportsEnabled: true,
                         useCustomLayout: formData.get('useCustomLayout') === 'on'
@@ -9105,6 +9184,9 @@ function MainApp() {
                      if (countFields.some(key => !Number.isSafeInteger(settingsPatch[key]) || settingsPatch[key] < 0 || settingsPatch[key] > 50) ||
                          durationFields.some(key => !Number.isSafeInteger(settingsPatch[key]) || settingsPatch[key] < 1 || settingsPatch[key] > 240)) {
                        return showMessage('Geçersiz Mola Ayarı', 'Mola hakları 0–50, süreler 1–240 dakika arasında tam sayı olmalıdır.', 'warning');
+                     }
+                     if (!Number.isSafeInteger(settingsPatch.reportDeskWaitMinutes) || settingsPatch.reportDeskWaitMinutes < 1 || settingsPatch.reportDeskWaitMinutes > 240) {
+                       return showMessage('Geçersiz İhbar Bekleme Süresi', 'Tüm masalar için bekleme süresi 1–240 dakika arasında tam sayı olmalıdır.', 'warning');
                      }
                      systemSettingsSavingRef.current = true;
                      setSystemSettingsSaving(true);
@@ -9226,6 +9308,12 @@ function MainApp() {
                       <label className="block text-xs font-semibold text-slate-600">İhbar doğrulama süresi (dakika)
                         <input type="number" name="reportWaitTime" min="1" defaultValue={settings.reportWaitTime} className="w-full p-2 border rounded-lg mt-1" />
                       </label>
+                      <div className="rounded-xl bg-white border border-orange-200 p-3 space-y-2">
+                        <label className="block font-bold text-orange-900">İhbar sonrası tüm masaları alamama süresi (dakika)
+                          <input type="number" name="reportDeskWaitMinutes" min="1" max="240" step="1" required defaultValue={reportDeskWaitMinutes(settings)} className="w-full p-3 border border-orange-200 rounded-lg mt-2 text-slate-900 font-bold" />
+                        </label>
+                        <p className="text-xs text-slate-600">Varsayılan: 20 dakika. Yalnızca kesinleşen yeni ihlaller için geçerlidir. Devam eden beklemeler, aktif masalar ve aynı masa kısıtı değişmez.</p>
+                      </div>
                       <label className="block text-xs font-semibold text-slate-600">İhlal sınırı
                         <input type="number" name="strikeLimit" min="1" defaultValue={settings.strikeLimit} className="w-full p-2 border rounded-lg mt-1" />
                       </label>
@@ -9868,7 +9956,7 @@ function MainApp() {
           <p>Güncel kütüphane kullanım kurallarını aşağıdaki bağlantıdan inceleyebilirsiniz.</p>
           <RulesDocument content={libraryContent}/>
           {registrationRulesOpen && <>
-            <div className="bg-orange-50 border border-orange-200 rounded-xl p-3 text-orange-900"><h3 className="font-black flex items-center gap-2 mb-1"><AlertTriangle size={18}/> Önemli Bilgilendirme</h3><p>Kayıt sırasında beyan ettiğiniz bilgiler kontrol edilecektir. Yapılan kontroller sonucunda eksik, hatalı veya gerçeğe aykırı bilgi tespit edilmesi durumunda hesabınıza kısıtlama uygulanacaktır.</p></div>
+            <div className="bg-orange-50 border border-orange-200 rounded-xl p-3 text-orange-900"><h3 className="font-black flex items-center gap-2 mb-1"><AlertTriangle size={18}/> Önemli Bilgilendirme</h3><p className="whitespace-pre-wrap break-words">{libraryContent.registrationWarning || 'Kayıt sırasında beyan ettiğiniz bilgiler kontrol edilecektir. Yapılan kontroller sonucunda eksik, hatalı veya gerçeğe aykırı bilgi tespit edilmesi durumunda hesabınıza kısıtlama uygulanacaktır.'}</p></div>
             <label className="flex items-start gap-3 font-semibold"><input type="checkbox" disabled={!libraryContent.hasPdf} checked={registrationAccepted} onChange={e=>setRegistrationAccepted(e.target.checked)}/> Kütüphane kurallarını okudum ve kabul ediyorum.</label>
             <p className="text-xs text-slate-600">Tek bir Google Form dolduracaksınız. GM Özel Kod ve şifrenizi saklayın; form gönderimi doğrulanınca giriş açılır. Uygulamada Google hesabıyla giriş zorunlu değildir.</p>
             <button disabled={!libraryContent.hasPdf || !registrationAccepted || registrationBusy} onClick={startRegistration} className="w-full py-3 bg-green-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold">{registrationBusy?'Hesap Oluşturuluyor…':'Kuralları Onayla ve Hesabımı Oluştur'}</button>{registrationError && <p className="text-red-700">{registrationError}</p>}

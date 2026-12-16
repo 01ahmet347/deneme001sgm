@@ -14,7 +14,7 @@ export const USER_SESSION_FIELDS = Object.freeze([
   'activeDeskId', 'activeDeskRole', 'pendingDeskId', 'pendingDeskDeadline',
   'adminDeskOverrideDeskId', 'adminDeskOverrideSessionStart', 'breaks',
   'breaksResetDate', 'lastBreakSession', 'maintenanceWorkPause', 'lastActiveTime', 'gmDeskAccessAt',
-  'deskReclaimDeskId', 'deskReclaimAllowedAt', 'deskReleasedAt',
+  'deskReclaimDeskId', 'deskReclaimAllowedAt', 'deskReleasedAt', 'reportDeskWaitUntil',
   'lastAutoBreakRelease', 'mergeDay', 'mergeCount', 'activityUsedDay'
 ]);
 export function withoutSessionWrites(patch, bucket) {

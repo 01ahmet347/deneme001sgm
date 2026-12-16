@@ -1,18 +1,22 @@
 // Separate public content; never writes student, desk or settings records.
 import { dataCollection } from './firebase-admin.js';
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
+const DEFAULT_REGISTRATION_WARNING='Kayıt sırasında beyan ettiğiniz bilgiler kontrol edilecektir. Yapılan kontroller sonucunda eksik, hatalı veya gerçeğe aykırı bilgi tespit edilmesi durumunda hesabınıza kısıtlama uygulanacaktır.';
 const MAX_PDF=2*1024*1024, CHUNK=600000;
 const refFor=c=>c('sgmLibraryContent').doc('published');
 const chunkFor=(c,i)=>c('sgmLibraryContent').doc(`pdf-${i}`);
 export async function libraryContent(collection=dataCollection){
   const d=(await refFor(collection).get()).data()||{};
-  return {guide:typeof d.guide==='string'?d.guide:'',hasPdf:Number(d.pdfChunks)>0,pdfName:d.pdfName||'',updatedAt:d.updatedAt||0};
+  return {registrationWarning:typeof d.registrationWarning==='string'&&d.registrationWarning.trim()?d.registrationWarning:DEFAULT_REGISTRATION_WARNING,guide:typeof d.guide==='string'?d.guide:'',hasPdf:Number(d.pdfChunks)>0,pdfName:d.pdfName||'',updatedAt:d.updatedAt||0};
 }
 export async function manageLibraryContent(action,input,collection=dataCollection){
   const ref=refFor(collection);
   if(action==='admin_content_guide'){
     if(typeof input.guide!=='string'||input.guide.length>20000)throw fail('Rehber en fazla 20.000 karakter olabilir.');
     await ref.set({guide:input.guide,updatedAt:Date.now()},{merge:true});
+  }else if(action==='admin_content_warning'){
+    if(typeof input.registrationWarning!=='string'||!input.registrationWarning.trim()||input.registrationWarning.length>1000)throw fail('Kayıt uyarısı 1–1000 karakter olmalıdır.');
+    await ref.set({registrationWarning:input.registrationWarning.trim(),updatedAt:Date.now()},{merge:true});
   }else if(action==='admin_content_pdf'||action==='admin_content_delete'){
     let encoded='',name='';
     if(action==='admin_content_pdf'){
